@@ -32,7 +32,7 @@ lazy_static::lazy_static! {
 // 中間証明書を送ってこないサーバー向けに `.with_extra_root_certificates()` で使用する
 include!(concat!(env!("OUT_DIR"), "/lets_encrypt_gen_y.rs"));
 
-pub const ACCESS_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:141.0) Gecko/20100101 Firefox/161.0 edbot v0.2.4(https://github.com/oageo/emergency-dispatch)";
+pub const ACCESS_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0 edbot v0.3.0(https://github.com/oageo/emergency-dispatch)";
 
 // HTTPリクエスト用のデフォルト値
 const DEFAULT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
