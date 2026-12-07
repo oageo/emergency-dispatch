@@ -24,7 +24,7 @@ A Rust application that scrapes emergency dispatch information from Japanese fir
 
 - **`main.rs`**: creates `dist/`, then runs in order: `get_all()` (all parsers) → `generate_list_json()` → `generate_all_json()` → `generate_rss_feed()`.
 - **`lib.rs`**: shared utilities and coordination:
-  - `get_all()`: executes every parser through the `call_parser!` macro, which logs an error and continues instead of stopping the run
+  - `get_all()`: registers every parser through the `call_parser!` macro, then `run_parsers()` executes them **in parallel** on worker threads (default 4; override with env `EMERGENCY_DISPATCH_CONCURRENCY`, `1` = sequential). A failure or panic in one parser is logged (with the parser name) and the run continues. Parsers must not share mutable state other than through `get_source_with_config()`; each writes only its own `dist/XXXXXX.json`.
   - `generate_list_json()` / `generate_all_json()` / `generate_rss_feed()`: build the combined outputs from the `dist/XXXXXX.json` files
   - `HttpRequestConfig` / `get_source_with_config()`: HTTP fetching (see [HTTP Configuration](#http-configuration))
   - `to_half_width()`: converts full-width digits to half-width
@@ -149,6 +149,7 @@ All requests go through `HttpRequestConfig` and `get_source_with_config()`:
 - **Host header**: sent by default from the `host` argument. Call `.without_host_header()` when the URL redirects to another host (e.g. published Google Sheets: `docs.google.com` → `*.googleusercontent.com`); otherwise the fixed Host is sent to the redirect target and the resulting 404 page comes back as `Ok`. Example: `parse_042153`.
 - **Missing intermediate certificates**: a server that omits its intermediate certificate may fail with `error sending request` depending on the environment (`openssl s_client -connect HOST:443 -showcerts` shows one certificate / verify code 21). For Let's Encrypt Gen Y certificates, call `.with_extra_root_certificates(LETS_ENCRYPT_GEN_Y_CERTS)`; `build.rs` downloads them at build time (no PEM is committed). Example: `parse_242012`.
 - **In-process cache**: `SOURCE_CACHE` caches responses by URL within one run, so parsers sharing a URL trigger one request.
+- **Per-host serialization**: because parsers run in parallel, `get_source_with_config()` takes a per-host lock (`HOST_LOCKS`) so requests to the same host go one at a time. This also keeps parsers that share a URL from fetching it twice (the second waits, then hits the cache). Parsers run in parallel threads, so log lines from different parsers interleave.
 
 ```rust
 let config = HttpRequestConfig::new(HOST, GET_SOURCE).with_shift_jis(true);

@@ -37,16 +37,27 @@ pub fn return_314013() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
 
-            // 例: "・09月11日09時18分頃、西伯郡大山町高田西高田で警戒事案が発生し、消防車が出動しております。"
-            let Some((date_time_part, rest)) = text.split_once("頃、") else {
+            // 新形式: "14時8分頃日野郡日野町根雨地内で救急応援事案が発生し、救急車と消防車が出動しております。"
+            // 旧形式: "・09月11日09時18分頃、西伯郡大山町高田西高田で警戒事案が発生し、消防車が出動しております。"
+            let Some((time_part, rest)) = text.split_once('頃') else {
                 continue;
             };
+            // 旧形式の「、」を除去
+            let rest = rest.trim_start_matches('、');
 
-            // "・09月11日09時18分" → "09:18"
-            let Some((_, time_str)) = date_time_part.split_once('日') else {
+            // 旧形式は日付付き（"09月11日09時18分"）なので、最後の"日"以降を時刻として使う
+            let time_part = time_part.rsplit_once('日').map_or(time_part, |(_, t)| t);
+
+            // "14時8分" → "14:08"、"09時18分" → "09:18"
+            let Some((hour_str, minute_str)) = time_part.split_once('時') else {
                 continue;
             };
-            let time = time_str.replace("時", ":").replace("分", "");
+            let minute_str = minute_str.split('分').next().unwrap_or("");
+            let digits = |s: &str| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>();
+            let (Ok(hour), Ok(minute)) = (digits(hour_str).parse::<u32>(), digits(minute_str).parse::<u32>()) else {
+                continue;
+            };
+            let time = format!("{:02}:{:02}", hour, minute);
 
             // 住所と災害種別を抽出
             let Some((location_and_type, _)) = rest.split_once("が発生し") else {
@@ -55,6 +66,9 @@ pub fn return_314013() -> Result<(), Box<dyn std::error::Error>> {
             let Some((location, disaster_type)) = location_and_type.rsplit_once('で') else {
                 continue;
             };
+
+            // 地内を除去（例: "日野郡日野町根雨地内" → "日野郡日野町根雨"）
+            let location = location.replace("地内", "");
 
             // 日南町の事案のみ（町村は郡名から始まる）
             if !location.starts_with("日野郡日南町") {
@@ -65,7 +79,7 @@ pub fn return_314013() -> Result<(), Box<dyn std::error::Error>> {
             // "警戒事案" → "警戒"、"火災" → そのまま
             let disaster_type = disaster_type.strip_suffix("事案").unwrap_or(disaster_type);
 
-            if !time.is_empty() && !disaster_type.is_empty() {
+            if !disaster_type.is_empty() {
                 disaster_data.push(json!({
                     "type": disaster_type,
                     "address": address,
