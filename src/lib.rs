@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::Write;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::Value;
 use chrono::{Local, NaiveTime, DateTime, Utc, Datelike, Timelike};
 use regex::Regex;
@@ -17,6 +18,13 @@ lazy_static::lazy_static! {
     /// 同一プロセス内で同じURLへの複数回のリクエストを1回に削減します。
     /// プロセス終了時に自動的にクリアされます。
     static ref SOURCE_CACHE: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
+
+    /// ホスト単位の取得ロック
+    ///
+    /// パーサーを並列実行しても、同一ホストへのリクエストは1本ずつに直列化します。
+    /// 同じURLを共有するパーサー（一部事務組合など）は、先行リクエストの完了後に
+    /// キャッシュから取得できるため、二重取得も起きません。
+    static ref HOST_LOCKS: Mutex<HashMap<String, Arc<Mutex<()>>>> = Mutex::new(HashMap::new());
 }
 
 // LETS_ENCRYPT_GEN_Y_CERTS: Let's Encrypt の Gen Y（RSA）階層の中間証明書（YR1〜YR3）と、
@@ -24,7 +32,7 @@ lazy_static::lazy_static! {
 // 中間証明書を送ってこないサーバー向けに `.with_extra_root_certificates()` で使用する
 include!(concat!(env!("OUT_DIR"), "/lets_encrypt_gen_y.rs"));
 
-pub const ACCESS_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:141.0) Gecko/20100101 Firefox/141.0 edbot v0.1.1(https://github.com/oageo/emergency-dispatch)";
+pub const ACCESS_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:141.0) Gecko/20100101 Firefox/161.0 edbot v0.2.4(https://github.com/oageo/emergency-dispatch)";
 
 // HTTPリクエスト用のデフォルト値
 const DEFAULT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
@@ -113,14 +121,38 @@ impl HttpRequestConfig {
     }
 }
 
+fn get_cached_source(url: &str) -> Option<String> {
+    let cache = SOURCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cached = cache.get(url)?;
+    println!("  [キャッシュ] {}", url);
+    Some(cached.clone())
+}
+
+fn host_lock_for(url: &str) -> Arc<Mutex<()>> {
+    let host = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or(url)
+        .to_string();
+    let mut locks = HOST_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(locks.entry(host).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
 pub fn get_source_with_config(config: &HttpRequestConfig) -> Result<String, Box<dyn std::error::Error>> {
     // キャッシュチェック
-    {
-        let cache = SOURCE_CACHE.lock().unwrap();
-        if let Some(cached) = cache.get(&config.url) {
-            println!("  [キャッシュ] {}", config.url);
-            return Ok(cached.clone());
-        }
+    if let Some(cached) = get_cached_source(&config.url) {
+        return Ok(cached);
+    }
+
+    // 同一ホストへのリクエストは直列化する（並列実行時の負荷集中と二重取得の防止）
+    let host_lock = host_lock_for(&config.url);
+    let _host_guard = host_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // ロック待ちの間に他のパーサーが取得済みの場合があるため、再度チェック
+    if let Some(cached) = get_cached_source(&config.url) {
+        return Ok(cached);
     }
 
     // HTTPリクエスト処理
@@ -179,7 +211,7 @@ pub fn get_source_with_config(config: &HttpRequestConfig) -> Result<String, Box<
 
     // キャッシュに保存
     {
-        let mut cache = SOURCE_CACHE.lock().unwrap();
+        let mut cache = SOURCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(config.url.clone(), body.clone());
     }
 
@@ -387,16 +419,57 @@ use crate::parse::parse_412082::return_412082;
 use crate::parse::parse_412104::return_412104;
 use crate::parse::parse_413275::return_413275;
 
+type ParserFn = fn() -> Result<(), Box<dyn std::error::Error>>;
+
+/// 並列実行するパーサーのスレッド数のデフォルト値
+const DEFAULT_PARSER_CONCURRENCY: usize = 8;
+
+/// 全パーサーをワーカースレッドで並列実行し、失敗した件数を返す
+///
+/// - 失敗（`Err`）やパニックは1件ごとに記録し、他のパーサーの実行は継続する
+/// - 同一ホストへのリクエストは `get_source_with_config()` 側で直列化される
+/// - スレッド数は環境変数 `EMERGENCY_DISPATCH_CONCURRENCY` で変更できる（1 で従来の逐次実行）
+fn run_parsers(parsers: &[(&'static str, ParserFn)]) -> usize {
+    let concurrency = std::env::var("EMERGENCY_DISPATCH_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_PARSER_CONCURRENCY)
+        .min(parsers.len().max(1));
+
+    let next = AtomicUsize::new(0);
+    let error_count = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..concurrency {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&(name, parser)) = parsers.get(i) else { break };
+                match std::panic::catch_unwind(parser) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        eprintln!("取得失敗 ({}): {}", name, e);
+                        error_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        eprintln!("取得失敗 ({}): パニックが発生しました", name);
+                        error_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    error_count.load(Ordering::Relaxed)
+}
+
 pub fn get_all() -> Result<(), Box<dyn std::error::Error>> {
-    let mut error_count = 0;
-    
-    // マクロで各返却関数を呼び出し、エラーをハンドル
+    let mut parsers: Vec<(&'static str, ParserFn)> = Vec::new();
+
+    // マクロで各返却関数を登録する（実行と失敗のハンドルは run_parsers が行う）
     macro_rules! call_parser {
-        ($func:expr) => {
-            if let Err(e) = $func {
-                eprintln!("取得失敗: {}", e);
-                error_count += 1;
-            }
+        ($func:ident()) => {
+            parsers.push((stringify!($func), $func as ParserFn));
         };
     }
 
@@ -583,15 +656,17 @@ pub fn get_all() -> Result<(), Box<dyn std::error::Error>> {
     call_parser!(return_412104());
     call_parser!(return_413275());
 
+    let total = parsers.len();
+    let error_count = run_parsers(&parsers);
+
     // すべてのパーサーが失敗した場合はエラーを返す
     if error_count > 0 {
         eprintln!("\n合計 {} 件のパーサーが失敗しました", error_count);
-        if error_count == 87 {
-            // 87はすべてのパーサー数（error_count がこの値の場合、全て失敗）
+        if error_count == total {
             return Err("すべてのパーサーが失敗しました".into());
         }
     }
-    
+
     Ok(())
 }
 
