@@ -24,7 +24,7 @@ A Rust application that scrapes emergency dispatch information from Japanese fir
 
 - **`main.rs`**: creates `dist/`, then runs in order: `get_all()` (all parsers) → `generate_list_json()` → `generate_all_json()` → `generate_rss_feed()`.
 - **`lib.rs`**: shared utilities and coordination:
-  - `get_all()`: registers every parser through the `call_parser!` macro, then `run_parsers()` executes them **in parallel** on worker threads (default 8; override with env `EMERGENCY_DISPATCH_CONCURRENCY`, `1` = sequential). A failure or panic in one parser is logged (with the parser name) and the run continues. Parsers must not share mutable state other than through `get_source_with_config()`; each writes only its own `dist/XXXXXX.json`.
+  - `get_all()`: registers every parser through the `call_parser!` macro, then `run_parsers()` executes them **in parallel** on worker threads (default 4; override with env `EMERGENCY_DISPATCH_CONCURRENCY`, `1` = sequential). A failure or panic in one parser is logged (with the parser name) and the run continues. Parsers must not share mutable state other than through `get_source_with_config()`; each writes only its own `dist/XXXXXX.json`.
   - `generate_list_json()` / `generate_all_json()` / `generate_rss_feed()`: build the combined outputs from the `dist/XXXXXX.json` files
   - `HttpRequestConfig` / `get_source_with_config()`: HTTP fetching (see [HTTP Configuration](#http-configuration))
   - `to_half_width()`: converts full-width digits to half-width

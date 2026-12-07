@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::Value;
-use chrono::{Local, NaiveTime, DateTime, Utc, Datelike, Timelike};
+use chrono::{Local, NaiveTime, Datelike, Timelike};
 use regex::Regex;
 use reqwest::blocking::Client;
 use reqwest::header::HeaderMap;
@@ -422,7 +422,7 @@ use crate::parse::parse_413275::return_413275;
 type ParserFn = fn() -> Result<(), Box<dyn std::error::Error>>;
 
 /// 並列実行するパーサーのスレッド数のデフォルト値
-const DEFAULT_PARSER_CONCURRENCY: usize = 8;
+const DEFAULT_PARSER_CONCURRENCY: usize = 4;
 
 /// 全パーサーをワーカースレッドで並列実行し、失敗した件数を返す
 ///
@@ -786,9 +786,10 @@ pub fn generate_rss_feed() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 時間順にソート
-    all_disasters.sort_by_key(|(time, _, _, _, _, _)| {
-        DateTime::parse_from_rfc3339(time).unwrap_or_else(|_| Utc::now().into())
-    });
+    // iso8601_time は "YYYY-MM-DDTHH:MM:SS"（固定幅・オフセットなし）なので、文字列比較がそのまま時系列順になる。
+    // （以前の parse_from_rfc3339 はオフセット無しで常に失敗し、呼び出しごとに異なる Utc::now() になって
+    //   全順序が崩れ、sort がパニックしていた）
+    all_disasters.sort_by(|a, b| a.0.cmp(&b.0));
 
     // 重複するguidを解決（シーケンス番号を付与）
     use std::collections::HashMap;
